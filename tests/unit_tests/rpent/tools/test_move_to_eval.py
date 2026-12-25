@@ -404,6 +404,38 @@ def test_export_skips_ambiguous_reset_and_target_boundaries(tmp_path):
     assert data["cases"] == []
 
 
+def test_export_reports_unknown_target_boundary_with_timed_reset(tmp_path):
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    run = _Trajectory(tmp_path)
+    run.call("reset", started_at=base, ended_at=base + timedelta(seconds=1))
+    run.call(
+        receipt={"move_status": "not_reached"}, started_at=None, ended_at=None
+    )
+    run.save()
+
+    data = json.loads(_export(tmp_path).read_text())
+    assert data["summary"]["ignored_breakdown"] == {"unknown_target_boundary": 1}
+    assert data["cases"] == []
+
+
+def test_export_without_action_prefix_ignores_reset_boundaries(tmp_path):
+    run = _Trajectory(tmp_path)
+    run.call("reset", started_at=None, ended_at=None)
+    target = run.call(status="failed", receipt={"error": "Controller failed"})
+    run.save()
+
+    output = tmp_path / "cases.json"
+    summary = export_replay_cases(
+        tmp_path,
+        output,
+        spec=replace(get_eval_spec(), include_action_prefix=False),
+    )
+    assert summary["ignored_breakdown"] == {}
+    (case,) = load_replay_bundle(output).cases
+    assert case.source["tool_call_id"] == target
+    assert case.prefix_actions == ()
+
+
 def test_export_skips_actions_with_unknown_tool_call_id(tmp_path):
     run = _Trajectory(tmp_path)
     step = run.call("execute_action")

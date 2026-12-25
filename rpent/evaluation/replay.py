@@ -212,7 +212,7 @@ def _slice_prefix_actions(
     last_reset: tuple[datetime, datetime] | None = None
     if resets:
         if target_interval is None:
-            return "unknown_reset_boundary"
+            return "unknown_target_boundary"
         target_start, target_end = target_interval
         for reset_start, reset_end in resets:
             if reset_end <= target_start:
@@ -458,15 +458,17 @@ def export_replay_cases(
                 continue
             tool_call_id = str(raw_call_id)
             tool_args = _parse_tool_args(call)
-            if actions is None:
-                actions = list(iter_jsonl(traj_root / "actions.jsonl"))
-            prefix = _slice_prefix_actions(
-                ordered_calls,
-                call_order,
-                actions,
-                tool_call_id,
-                replay.is_terminal_action if replay else None,
-            )
+            prefix: tuple[int, int] | str = (0, 0)
+            if spec.include_action_prefix:
+                if actions is None:
+                    actions = list(iter_jsonl(traj_root / "actions.jsonl"))
+                prefix = _slice_prefix_actions(
+                    ordered_calls,
+                    call_order,
+                    actions,
+                    tool_call_id,
+                    replay.is_terminal_action if replay else None,
+                )
             if isinstance(prefix, str):
                 ignored_breakdown[prefix] += 1
                 continue
