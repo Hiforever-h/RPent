@@ -22,6 +22,7 @@ import random
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -150,36 +151,120 @@ def _extract_env_config(
     return env_config, task_desc
 
 
+def _action_call_pos(
+    action: dict[str, Any], call_order: dict[str, int]
+) -> int | None:
+    raw_call_id = action.get("tool_call_id")
+    if raw_call_id is None:
+        return None
+    return call_order.get(str(raw_call_id))
+
+
+def _parse_call_time(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _call_interval(call: dict[str, Any]) -> tuple[datetime, datetime] | None:
+    started = _parse_call_time(call.get("started_at"))
+    ended = _parse_call_time(call.get("ended_at"))
+    if started is None or ended is None or ended < started:
+        return None
+    return started, ended
+
+
 def _slice_prefix_actions(
     ordered_calls: Sequence[dict[str, Any]],
     call_order: dict[str, int],
     actions: Sequence[dict[str, Any]],
     target_call_id: str,
     is_terminal_action: Callable[[dict[str, Any]], bool] | None,
-) -> tuple[int, int] | None:
-    """Return the prefix since the last completed reset, or None if it ended the episode."""
+) -> tuple[int, int] | str:
+    """Return the contiguous prefix slice before the target call.
+
+    The slice follows the recorded action execution order, so calls that
+    execute out of registration order still contribute their actions when
+    they ran before the target. Reset and target boundaries use the recorded
+    call intervals instead of registration order, and any concurrent action
+    or inconsistent action order is rejected. Returns an ignored-breakdown
+    reason when the prefix cannot be replayed safely.
+    """
+    target_pos = call_order[target_call_id]
+    target_interval = _call_interval(ordered_calls[target_pos])
+
+    resets: list[tuple[datetime, datetime]] = []
+    for call in ordered_calls:
+        if call.get("name") not in _RESET_TOOL_NAMES or call.get("status") != "completed":
+            continue
+        interval = _call_interval(call)
+        if interval is None:
+            return "unknown_reset_boundary"
+        resets.append(interval)
+
+    last_reset: tuple[datetime, datetime] | None = None
+    if resets:
+        if target_interval is None:
+            return "unknown_reset_boundary"
+        target_start, target_end = target_interval
+        for reset_start, reset_end in resets:
+            if reset_end <= target_start:
+                if last_reset is None or reset_end > last_reset[1]:
+                    last_reset = (reset_start, reset_end)
+            elif reset_start < target_end:
+                return "ambiguous_prefix_order"
+
     if not actions:
         return 0, 0
 
-    target_pos = call_order[target_call_id]
-    last_reset_pos = -1
-    for idx in range(target_pos):
-        prev = ordered_calls[idx]
-        if prev.get("name") in _RESET_TOOL_NAMES and prev.get("status") == "completed":
-            last_reset_pos = idx
-
+    intervals: dict[int, tuple[datetime, datetime] | None] = {}
     prefix_start: int | None = None
     prefix_len = 0
+    saw_target_action = False
+    saw_after_target = False
     for action_index, action in enumerate(actions):
-        pos = call_order.get(action.get("tool_call_id", ""), -1)
-        if last_reset_pos < pos < target_pos:
+        pos = _action_call_pos(action, call_order)
+        if pos is None:
+            return "unknown_prefix_action"
+        if pos == target_pos:
+            saw_target_action = True
+            continue
+        if pos not in intervals:
+            intervals[pos] = _call_interval(ordered_calls[pos])
+        interval = intervals[pos]
+        if interval is None:
+            return "unknown_action_boundary"
+        if last_reset is not None:
+            if interval[1] <= last_reset[0]:
+                if prefix_start is not None or saw_target_action or saw_after_target:
+                    return "non_contiguous_prefix"
+                continue
+            if interval[0] < last_reset[1]:
+                return "ambiguous_prefix_order"
+        if target_interval is None:
+            return "unknown_target_boundary"
+        target_start, target_end = target_interval
+        if interval[1] <= target_start:
+            if saw_target_action or saw_after_target:
+                return "non_contiguous_prefix"
             if is_terminal_action is not None and is_terminal_action(action):
-                return None
+                return "episode_ended"
             if prefix_start is None:
                 prefix_start = action_index
+            elif action_index != prefix_start + prefix_len:
+                return "non_contiguous_prefix"
             prefix_len += 1
-        elif pos >= target_pos:
-            break
+        elif interval[0] >= target_end:
+            saw_after_target = True
+        else:
+            return "ambiguous_prefix_order"
     return (0 if prefix_start is None else prefix_start), prefix_len
 
 
@@ -382,8 +467,8 @@ def export_replay_cases(
                 tool_call_id,
                 replay.is_terminal_action if replay else None,
             )
-            if prefix is None:
-                ignored_breakdown["episode_ended"] += 1
+            if isinstance(prefix, str):
+                ignored_breakdown[prefix] += 1
                 continue
             prefix_start, prefix_len = prefix
 

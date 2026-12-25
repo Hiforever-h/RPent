@@ -20,6 +20,7 @@ import sys
 import tracemalloc
 from argparse import Namespace
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from textwrap import dedent
 
 import numpy as np
@@ -36,10 +37,13 @@ from rpent.robots import get_robot_spec
 from rpent.session import EnvState, Payload
 from rpent.tools.move_to.eval_spec import get_eval_spec
 
+_UNSET = object()
+
 
 class _Trajectory:
     def __init__(self, path, robot="libero", **scene):
         self.state = EnvState(path)
+        self._time = datetime(2026, 1, 1, tzinfo=timezone.utc)
         config = {
             "arguments": {"robot_name": robot, **scene},
             "run": {"recipe_tag": "move"},
@@ -49,12 +53,31 @@ class _Trajectory:
         )
         self.planner = self.state.register_planner(backend="api")
 
-    def call(self, name="move_to", *, status="completed", receipt=None, **args):
+    def call(
+        self,
+        name="move_to",
+        *,
+        status="completed",
+        receipt=None,
+        started_at=_UNSET,
+        ended_at=_UNSET,
+        **args,
+    ):
+        if started_at is _UNSET and ended_at is _UNSET:
+            started_at = self._time
+            ended_at = self._time + timedelta(seconds=1)
+        else:
+            started_at = None if started_at is _UNSET else started_at
+            ended_at = None if ended_at is _UNSET else ended_at
+        if ended_at is not None:
+            self._time = max(self._time, ended_at + timedelta(seconds=1))
         return self.state.register_tool_call(
             planner_id=self.planner,
             name=name,
             status=status,
             arguments=Payload("json", args),
+            started_at=started_at,
+            ended_at=ended_at,
             raw_result=Payload("rpent.tool_result", {"data": receipt})
             if receipt is not None
             else None,
@@ -156,6 +179,267 @@ def test_export_classifies_errors_and_skips_incomplete_calls(tmp_path):
         "episode_ended": 1,
         "missing_raw_result": 1,
     }
+
+
+def test_export_classifies_robotwin_runtime_failure_as_call_failed(tmp_path):
+    run = _Trajectory(tmp_path, "robotwin")
+    run.call(
+        arm="right",
+        xyz=[0, 0, 0],
+        receipt={
+            "move_status": "not_reached",
+            "reached": False,
+            "completed": False,
+            "stop_reason": "runtime_failure",
+        },
+    )
+    run.save()
+
+    summary = json.loads(_export(tmp_path).read_text())["summary"]
+    assert summary["bad_breakdown"] == {"call_failed": 1}
+
+
+def test_export_uses_execution_order_for_parallel_calls(tmp_path):
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    run = _Trajectory(tmp_path)
+    first = run.call(
+        xyz=[0.1, 0, 0.2],
+        receipt={"move_status": "not_reached", "reached": False},
+        started_at=base + timedelta(seconds=4),
+        ended_at=base + timedelta(seconds=5),
+    )
+    second = run.call(
+        xyz=[0.2, 0, 0.2],
+        receipt={"move_status": "reached", "reached": True},
+        started_at=base,
+        ended_at=base + timedelta(seconds=1),
+    )
+    run.action(second, Payload("libero.action", np.zeros(7)))
+    run.action(first, Payload("libero.action", np.ones(7)))
+    run.save()
+
+    (case,) = load_replay_bundle(_export(tmp_path)).cases
+    assert case.source["tool_call_id"] == first
+    assert [action["data"] for action in case.prefix_actions] == [[0.0] * 7]
+
+
+def test_export_skips_action_overlapping_target_call(tmp_path):
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    run = _Trajectory(tmp_path)
+    target = run.call(
+        receipt={"move_status": "not_reached", "reached": False},
+        started_at=base + timedelta(seconds=10),
+        ended_at=base + timedelta(seconds=20),
+    )
+    other = run.call(
+        "execute_action",
+        started_at=base + timedelta(seconds=15),
+        ended_at=base + timedelta(seconds=16),
+    )
+    run.action(other, Payload("libero.action", np.zeros(7)))
+    run.action(target, Payload("libero.action", np.ones(7)))
+    run.save()
+
+    data = json.loads(_export(tmp_path).read_text())
+    assert data["summary"]["ignored_breakdown"] == {"ambiguous_prefix_order": 1}
+    assert data["cases"] == []
+
+
+def test_export_skips_overlapping_action_after_target_action(tmp_path):
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    run = _Trajectory(tmp_path)
+    target = run.call(
+        receipt={"move_status": "not_reached", "reached": False},
+        started_at=base + timedelta(seconds=10),
+        ended_at=base + timedelta(seconds=20),
+    )
+    other = run.call(
+        "execute_action",
+        started_at=base + timedelta(seconds=15),
+        ended_at=base + timedelta(seconds=16),
+    )
+    run.action(target, Payload("libero.action", np.ones(7)))
+    run.action(other, Payload("libero.action", np.zeros(7)))
+    run.save()
+
+    data = json.loads(_export(tmp_path).read_text())
+    assert data["summary"]["ignored_breakdown"] == {"ambiguous_prefix_order": 1}
+    assert data["cases"] == []
+
+
+def test_export_skips_empty_actions_with_overlapping_reset(tmp_path):
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    run = _Trajectory(tmp_path)
+    run.call(
+        "reset",
+        started_at=base + timedelta(seconds=12),
+        ended_at=base + timedelta(seconds=13),
+    )
+    run.call(
+        receipt={"move_status": "not_reached", "reached": False},
+        started_at=base + timedelta(seconds=10),
+        ended_at=base + timedelta(seconds=20),
+    )
+    run.save()
+
+    data = json.loads(_export(tmp_path).read_text())
+    assert data["summary"]["ignored_breakdown"] == {"ambiguous_prefix_order": 1}
+    assert data["cases"] == []
+
+
+def test_export_uses_execution_order_for_no_action_target(tmp_path):
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    run = _Trajectory(tmp_path)
+    target = run.call(
+        receipt={"move_status": "not_reached", "reached": False},
+        started_at=base + timedelta(seconds=10),
+        ended_at=base + timedelta(seconds=11),
+    )
+    later = run.call(
+        "execute_action",
+        started_at=base,
+        ended_at=base + timedelta(seconds=1),
+    )
+    run.action(later, Payload("libero.action", np.ones(7)))
+    run.save()
+
+    (case,) = load_replay_bundle(_export(tmp_path)).cases
+    assert case.source["tool_call_id"] == target
+    assert [action["data"] for action in case.prefix_actions] == [[1.0] * 7]
+
+
+def test_export_uses_execution_order_for_reset_boundary(tmp_path):
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    run = _Trajectory(tmp_path)
+    early = run.call(
+        "execute_action",
+        started_at=base + timedelta(seconds=12),
+        ended_at=base + timedelta(seconds=13),
+    )
+    run.call(
+        "reset",
+        started_at=base + timedelta(seconds=10),
+        ended_at=base + timedelta(seconds=11),
+    )
+    run.call(
+        receipt={"move_status": "not_reached", "reached": False},
+        started_at=base + timedelta(seconds=20),
+        ended_at=base + timedelta(seconds=21),
+    )
+    run.action(early, Payload("libero.action", [2] * 7))
+    run.save()
+
+    (case,) = load_replay_bundle(_export(tmp_path)).cases
+    assert [action["data"] for action in case.prefix_actions] == [[2] * 7]
+
+
+def test_export_skips_ambiguous_reset_and_target_boundaries(tmp_path):
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    run = _Trajectory(tmp_path)
+    early = run.call(
+        "execute_action",
+        started_at=base + timedelta(seconds=10),
+        ended_at=base + timedelta(seconds=15),
+    )
+    run.call(
+        "reset",
+        started_at=base + timedelta(seconds=12),
+        ended_at=base + timedelta(seconds=13),
+    )
+    run.call(
+        receipt={"move_status": "not_reached", "reached": False},
+        started_at=base + timedelta(seconds=20),
+        ended_at=base + timedelta(seconds=21),
+    )
+    run.action(early, Payload("libero.action", [1] * 7))
+    run.save()
+
+    data = json.loads(_export(tmp_path).read_text())
+    assert data["summary"]["ignored_breakdown"] == {"ambiguous_prefix_order": 1}
+    assert data["cases"] == []
+
+    missing = tmp_path / "missing"
+    other = _Trajectory(missing)
+    no_time = other.call("execute_action", started_at=None, ended_at=None)
+    other.call(receipt={"move_status": "not_reached"})
+    other.action(no_time, Payload("libero.action", [1] * 7))
+    other.save()
+    data = json.loads(_export(missing).read_text())
+    assert data["summary"]["ignored_breakdown"] == {"unknown_action_boundary": 1}
+    assert data["cases"] == []
+
+    untimed_target = tmp_path / "untimed_target"
+    target_run = _Trajectory(untimed_target)
+    target_run.call(receipt={"move_status": "not_reached"}, started_at=None, ended_at=None)
+    target_run.action(
+        target_run.call("execute_action"), Payload("libero.action", [1] * 7)
+    )
+    target_run.save()
+    data = json.loads(_export(untimed_target).read_text())
+    assert data["summary"]["ignored_breakdown"] == {"unknown_target_boundary": 1}
+    assert data["cases"] == []
+
+    untimed_action_target = tmp_path / "untimed_action_target"
+    action_target_run = _Trajectory(untimed_action_target)
+    step = action_target_run.call("execute_action")
+    target = action_target_run.call(
+        receipt={"move_status": "not_reached"}, started_at=None, ended_at=None
+    )
+    action_target_run.action(step, Payload("libero.action", [1] * 7))
+    action_target_run.action(target, Payload("libero.action", [2] * 7))
+    action_target_run.save()
+    data = json.loads(_export(untimed_action_target).read_text())
+    assert data["summary"]["ignored_breakdown"] == {"unknown_target_boundary": 1}
+    assert data["cases"] == []
+
+    noisy_reset = tmp_path / "noisy_reset"
+    reset_run = _Trajectory(noisy_reset)
+    step = reset_run.call("execute_action")
+    reset_run.call("reset", started_at=None, ended_at=None)
+    reset_run.call(receipt={"move_status": "not_reached"})
+    reset_run.action(step, Payload("libero.action", [1] * 7))
+    reset_run.save()
+    data = json.loads(_export(noisy_reset).read_text())
+    assert data["summary"]["ignored_breakdown"] == {"unknown_reset_boundary": 1}
+    assert data["cases"] == []
+
+
+def test_export_skips_actions_with_unknown_tool_call_id(tmp_path):
+    run = _Trajectory(tmp_path)
+    step = run.call("execute_action")
+    run.call(receipt={"move_status": "not_reached"})
+    run.action(step, Payload("libero.action", [1] * 7))
+    saved = run.save()
+    actions_path = saved / "actions.jsonl"
+    entries = [
+        json.loads(line) for line in actions_path.read_text().splitlines() if line
+    ]
+    entries[0]["tool_call_id"] = "T999"
+    actions_path.write_text(
+        "".join(json.dumps(entry) + "\n" for entry in entries)
+    )
+
+    data = json.loads(_export(tmp_path).read_text())
+    assert data["summary"]["ignored_breakdown"] == {"unknown_prefix_action": 1}
+    assert data["cases"] == []
+
+
+def test_export_skips_non_contiguous_prefix_actions(tmp_path):
+    run = _Trajectory(tmp_path)
+    early = run.call("execute_action")
+    run.call("reset")
+    middle = run.call("execute_action")
+    target = run.call(xyz=[0, 0, 0], receipt={"move_status": "not_reached"})
+    action = lambda value: Payload("libero.action", [value] * 7)  # noqa: E731
+    run.action(middle, action(1))
+    run.action(early, action(2))
+    run.action(middle, action(3))
+    run.action(target, action(4))
+    run.save()
+
+    data = json.loads(_export(tmp_path).read_text())
+    assert data["summary"]["ignored_breakdown"] == {"non_contiguous_prefix": 1}
+    assert data["cases"] == []
 
 
 def test_sampling_preserves_recording_order_for_calls_with_the_same_prefix(tmp_path):

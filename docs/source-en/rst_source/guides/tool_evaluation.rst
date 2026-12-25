@@ -118,7 +118,9 @@ Case Selection
 
 Each file contains cases for one robot. If the input directory contains
 recordings from several robots, use ``--robot`` to export each separately.
-The exporter skips RoboDojo runs recorded with ``--random``.
+The exporter skips exploration runs recorded with ``--explore`` and RoboDojo
+runs recorded with ``--random``. It also skips calls whose actions since the
+last reset cannot be replayed as one contiguous prefix.
 
 - By default, the ``move_to`` exporter keeps only failures classified as
   ``not_reached``, ``plan_failed``, ``degenerate_orientation``, or ``call_failed``.
