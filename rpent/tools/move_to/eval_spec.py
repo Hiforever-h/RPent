@@ -71,6 +71,8 @@ def _classify_receipt(
         return "bad_case", status
     if failed or data.get("error") is not None:
         return "bad_case", "call_failed"
+    if data.get("stop_reason") == "runtime_failure":
+        return "bad_case", "call_failed"
     if status == "not_reached":
         return "bad_case", status
     if status == "episode_ended":
@@ -153,7 +155,7 @@ class _MoveToEvaluator:
         from rpent.evaluation import CaseResult
 
         tool = self.binding.bind(runtime)
-        args = tool.args_schema.model_validate(case.tool_args, strict=True).model_dump()
+        args = tool.validated_kwargs(case.tool_args)
         metrics: dict[str, float | int | bool | None] = {}
         if "before_xyz" in case.expected:
             actual = self.binding.read_xyz(runtime.env, args.get("arm"))

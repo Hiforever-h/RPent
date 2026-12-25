@@ -58,8 +58,9 @@ Set up the simulator and assets as described in the
 
 For each case, RPent resets the environment and replays the recorded actions
 to restore the state just before the original call. Replay starts after the
-last completed reset. If there was none, it starts at the beginning of the
-trajectory. RPent then runs the current tool with the recorded arguments.
+latest completed reset recorded before the call, or at the beginning of the
+trajectory if there is none. RPent then runs the current tool with the
+recorded arguments.
 
 Read the Report
 ---------------
@@ -118,7 +119,9 @@ Case Selection
 
 Each file contains cases for one robot. If the input directory contains
 recordings from several robots, use ``--robot`` to export each separately.
-The exporter skips RoboDojo runs recorded with ``--random``.
+The exporter skips exploration runs recorded with ``--explore`` and RoboDojo
+runs recorded with ``--random``. It also skips calls whose actions since the
+last completed reset cannot be replayed as one contiguous prefix.
 
 - By default, the ``move_to`` exporter keeps only failures classified as
   ``not_reached``, ``plan_failed``, ``degenerate_orientation``, or ``call_failed``.
@@ -129,5 +132,7 @@ The exporter skips RoboDojo runs recorded with ``--random``.
   calls that returned ``move_status="episode_ended"``.
 - In LIBERO, RoboTwin, and RoboDojo, replay stops when an action ends the
   episode. The exporter skips subsequent calls until the next completed
-  reset. RoboCasa365 allows actions after task success, so subsequent calls
-  remain eligible.
+  reset. Because ``--explore`` trajectories are skipped and evaluation runs
+  do not provide a completed reset, such calls normally remain skipped for
+  the rest of the trajectory. RoboCasa365 allows actions after task success,
+  so subsequent calls remain eligible.
